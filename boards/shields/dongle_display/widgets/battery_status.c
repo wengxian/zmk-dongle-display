@@ -21,7 +21,12 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include "battery_status.h"
 
-#if IS_ENABLED(CONFIG_SHIELD_VELVET_DONGLE)
+#define DETECT_BATTERY_SIDE_FROM_KEY \
+    (IS_ENABLED(CONFIG_SHIELD_VELVET_DONGLE) || \
+     IS_ENABLED(CONFIG_SHIELD_EYELASH_SOFLE_CENTRAL_DONGLE) || \
+     IS_ENABLED(CONFIG_SHIELD_EYESLASH_SOFLE_CENTRAL_DONGLE))
+
+#if DETECT_BATTERY_SIDE_FROM_KEY
 #include <dt-bindings/zmk/matrix_transform.h>
 #include <zephyr/sys/atomic.h>
 #include <zmk/events/position_state_changed.h>
@@ -30,7 +35,7 @@ BUILD_ASSERT(ZMK_SPLIT_BLE_PERIPHERAL_COUNT == 2);
 static atomic_t left_slot = ATOMIC_INIT(-1);
 static const uint16_t matrix_positions[] = DT_PROP(DT_NODELABEL(default_transform), map);
 
-/* Velvet's right matrix starts at column 7 in velvet_right.overlay. */
+/* The supported Velvet and Sofle transforms start the right half at column 7. */
 static int left_slot_for_key(const struct zmk_position_state_changed *key) {
     if (!key->state || key->source >= 2 || key->position >= ARRAY_SIZE(matrix_positions)) {
         return -1;
@@ -147,7 +152,7 @@ static struct battery_state battery_status_get_state(const zmk_event_t *eh) {
     state.usb_present = zmk_usb_is_powered();
 #endif
 #endif
-#if IS_ENABLED(CONFIG_SHIELD_VELVET_DONGLE)
+#if DETECT_BATTERY_SIDE_FROM_KEY
     const int left = atomic_get(&left_slot);
     if (left < 0) {
         return state; /* Keep both peripheral rows at --% until a physical key identifies them. */
@@ -155,7 +160,7 @@ static struct battery_state battery_status_get_state(const zmk_event_t *eh) {
 #endif
     for (uint8_t side = 0; side < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; side++) {
         uint8_t slot = side;
-#if IS_ENABLED(CONFIG_SHIELD_VELVET_DONGLE)
+#if DETECT_BATTERY_SIDE_FROM_KEY
         slot = side == 0 ? left : 1 - left;
 #endif
         zmk_split_central_get_peripheral_battery_level(slot, &state.levels[side + SOURCE_OFFSET]);
@@ -168,7 +173,7 @@ ZMK_DISPLAY_WIDGET_LISTENER(widget_dongle_battery_status, struct battery_state,
 
 ZMK_SUBSCRIPTION(widget_dongle_battery_status, zmk_peripheral_battery_state_changed);
 
-#if IS_ENABLED(CONFIG_SHIELD_VELVET_DONGLE)
+#if DETECT_BATTERY_SIDE_FROM_KEY
 static int identify_battery_side(const zmk_event_t *eh) {
     const int left = left_slot_for_key(as_zmk_position_state_changed(eh));
     if (left >= 0 && atomic_get(&left_slot) != left) {
