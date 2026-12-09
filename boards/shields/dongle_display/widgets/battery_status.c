@@ -12,6 +12,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zmk/battery.h>
 #include <zmk/ble.h>
+#include <zmk/split/central.h>
 #include <zmk/display.h>
 #include <zmk/events/battery_state_changed.h>
 #include <zmk/events/usb_conn_state_changed.h>
@@ -32,11 +33,13 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define BUFFER_SIZE LV_CANVAS_BUF_SIZE(5, 8, LV_COLOR_FORMAT_GET_BPP(LV_COLOR_FORMAT_L8), LV_DRAW_BUF_STRIDE_ALIGN)
 
-static sys_slist_t widgets = SYS_SLIST_STATIC_INIT(&widgets);
+/* Six 8-pixel characters with 1-pixel spacing, then a gap and the 5-pixel icon. */
+#define LABEL_WIDTH 53
+#define ICON_X (LABEL_WIDTH + 2)
+#define ROW_HEIGHT 10
 
 struct battery_state {
-    uint8_t source;
-    uint8_t level;
+    uint8_t levels[ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET];
     bool usb_present;
 };
 
@@ -90,59 +93,46 @@ static void draw_battery(lv_obj_t *canvas, uint8_t level, bool usb_present) {
     lv_canvas_finish_layer(canvas, &layer);
 }
 
-static void set_battery_symbol(lv_obj_t *widget, struct battery_state state) {
-    if (state.source >= ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET) {
-        return;
+static char battery_indicator(uint8_t row) {
+#if IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY)
+    if (row == 0) {
+        return 'C';
     }
-    LOG_DBG("source: %d, level: %d, usb: %d", state.source, state.level, state.usb_present);
-    lv_obj_t *symbol = battery_objects[state.source].symbol;
-    lv_obj_t *label = battery_objects[state.source].label;
+#endif
+    uint8_t slot = row - SOURCE_OFFSET;
+    return slot == 0 ? 'L' : slot == 1 ? 'R' : '1' + slot;
+}
 
-    draw_battery(symbol, state.level, state.usb_present);
-    // lv_label_set_text_fmt(label, "%4u%% ", state.level);
-    lv_label_set_text_fmt(obj->label, "%c %3u%%", battery_indicator(row), (unsigned)level);
-    
-    if (state.level > 0 || state.usb_present) {
-        lv_obj_clear_flag(symbol, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(symbol);
-        lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(label);
-    } else {
-        lv_obj_add_flag(symbol, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+static void battery_status_update_cb(struct battery_state state) {
+    for (uint8_t row = 0; row < ARRAY_SIZE(battery_objects); row++) {
+        const bool central = SOURCE_OFFSET && row == 0;
+        const uint8_t level = state.levels[row];
+        struct battery_object *obj = &battery_objects[row];
+        if (!central && level == 0) {
+            /* ZMK clears a peripheral's cached level to zero on disconnect. */
+            lv_label_set_text_fmt(obj->label, "%c  --%%", battery_indicator(row));
+            lv_obj_add_flag(obj->symbol, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+
+        lv_label_set_text_fmt(obj->label, "%c %3u%%", battery_indicator(row), (unsigned)level);
+        draw_battery(obj->symbol, level, central && state.usb_present);
+        lv_obj_clear_flag(obj->symbol, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
-void battery_status_update_cb(struct battery_state state) {
-    struct zmk_widget_dongle_battery_status *widget;
-    SYS_SLIST_FOR_EACH_CONTAINER(&widgets, widget, node) { set_battery_symbol(widget->obj, state); }
-}
-
-static struct battery_state peripheral_battery_status_get_state(const zmk_event_t *eh) {
-    const struct zmk_peripheral_battery_state_changed *ev = as_zmk_peripheral_battery_state_changed(eh);
-    return (struct battery_state){
-        .source = ev->source + SOURCE_OFFSET,
-        .level = ev->state_of_charge,
-    };
-}
-
-static struct battery_state central_battery_status_get_state(const zmk_event_t *eh) {
-    const struct zmk_battery_state_changed *ev = as_zmk_battery_state_changed(eh);
-    return (struct battery_state) {
-        .source = 0,
-        .level = (ev != NULL) ? ev->state_of_charge : zmk_battery_state_of_charge(),
+static struct battery_state battery_status_get_state(const zmk_event_t *eh) {
+    struct battery_state state = {0};
+#if IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY)
+    state.levels[0] = zmk_battery_state_of_charge();
 #if IS_ENABLED(CONFIG_USB_DEVICE_STACK)
-        .usb_present = zmk_usb_is_powered(),
-#endif /* IS_ENABLED(CONFIG_USB_DEVICE_STACK) */
-    };
-}
-
-static struct battery_state battery_status_get_state(const zmk_event_t *eh) { 
-    if (as_zmk_peripheral_battery_state_changed(eh) != NULL) {
-        return peripheral_battery_status_get_state(eh);
-    } else {
-        return central_battery_status_get_state(eh);
+    state.usb_present = zmk_usb_is_powered();
+#endif
+#endif
+    for (uint8_t slot = 0; slot < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; slot++) {
+        zmk_split_central_get_peripheral_battery_level(slot, &state.levels[slot + SOURCE_OFFSET]);
     }
+    return state;
 }
 
 ZMK_DISPLAY_WIDGET_LISTENER(widget_dongle_battery_status, struct battery_state,
@@ -163,7 +153,8 @@ ZMK_SUBSCRIPTION(widget_dongle_battery_status, zmk_usb_conn_state_changed);
 int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_status *widget, lv_obj_t *parent) {
     widget->obj = lv_obj_create(parent);
 
-    lv_obj_set_size(widget->obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_remove_style_all(widget->obj);
+    lv_obj_set_size(widget->obj, ICON_X + 5, ARRAY_SIZE(battery_objects) * ROW_HEIGHT);
 
     for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET; i++) {
         lv_obj_t *image_canvas = lv_canvas_create(widget->obj);
@@ -171,19 +162,16 @@ int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_statu
 
         lv_canvas_set_buffer(image_canvas, battery_image_buffer[i], 5, 8, LV_COLOR_FORMAT_L8);
 
-        lv_obj_align(image_canvas, LV_ALIGN_TOP_RIGHT, 0, i * 10);
-        lv_obj_align_to(battery_label, image_canvas, LV_ALIGN_OUT_LEFT_MID, 0, 0);
+        lv_obj_set_pos(image_canvas, ICON_X, i * ROW_HEIGHT);
+        lv_obj_set_pos(battery_label, 0, i * ROW_HEIGHT);
+        lv_obj_set_width(battery_label, LABEL_WIDTH);
+        lv_label_set_long_mode(battery_label, LV_LABEL_LONG_MODE_CLIP);
 
-        lv_obj_add_flag(image_canvas, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(battery_label, LV_OBJ_FLAG_HIDDEN);
-        
         battery_objects[i] = (struct battery_object){
             .symbol = image_canvas,
             .label = battery_label,
         };
     }
-
-    sys_slist_append(&widgets, &widget->node);
 
     widget_dongle_battery_status_init();
 
